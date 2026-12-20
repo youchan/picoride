@@ -6,6 +6,7 @@ require "open3"
 require "shellwords"
 require "fileutils"
 require "uri"
+require "digest"
 require_relative "background_job"
 require_relative "r2p2_state"
 require_relative "project_store"
@@ -1177,6 +1178,7 @@ module Picoride
       build_cmd << " -DPICORB_VM=#{BUILD_VM_FLAGS[vm]}" if vm
 
       env_assignments = [prepare_project_build_config(root)]
+      invalidate_libmruby_if_gems_changed(root, state_dir)
       compile = "#{ESP32_COMPILE_STORAGE_COMMAND} && "
 
       if sdkconfig_state(state_dir) != { usb_console: usb_console, psram: psram }
@@ -1191,6 +1193,34 @@ module Picoride
       else
         "#{compile}#{env_assignments.join(' ')} #{build_cmd}"
       end
+    end
+
+    # R2P2-ESP32のCMakeLists.txt(components/picoruby-esp32)は、libmruby.aを作る`rake`を
+    # 「本家のbuild_config(MRUBY_CONFIG)か、R2P2-ESP32直下のmrbgems/が変わったとき」
+    # しか走らせない(add_custom_commandのDEPENDS)。picorideが足すgem(プロジェクトの
+    # mrbgems/)とbuild_config.rbは、PROJECT_BUILD_CONFIG経由でフックから読まれるだけで
+    # CMakeからは見えないので、gemを追加・編集しても差分ビルドでは`rake`が走らず、
+    # 古いlibmruby.aのままリンクされる(T-Watch用プロジェクトでPCF8563のgemを足したときに
+    # 実際に踏んだ。ビルドは成功するのに実機には入っていない)。
+    # そこで、生成したbuild_configとプロジェクトのmrbgems/以下の中身のダイジェストを
+    # 状態ディレクトリに覚えておき、変わっていたらlibmruby.aを消して`rake`を走らせる
+    # (rake自体は差分ビルドなので、消しても全部作り直しにはならない)。
+    LIBMRUBY_DIGEST_FILENAME = ".picoride-libmruby-inputs"
+
+    def invalidate_libmruby_if_gems_changed(root, state_dir)
+      digest = Digest::SHA256.new
+      digest << File.read(File.join(root, GENERATED_BUILD_CONFIG_FILENAME))
+      Dir.glob(File.join(root, MRBGEMS_DIRNAME, "**", "*")).sort.each do |path|
+        next unless File.file?(path)
+        digest << path.delete_prefix(root) << "\0" << File.binread(path) << "\0"
+      end
+      digest_file = File.join(state_dir, LIBMRUBY_DIGEST_FILENAME)
+      current = digest.hexdigest
+      return if File.exist?(digest_file) && File.read(digest_file).strip == current
+
+      Dir.glob(File.join(state_dir, "components", "picoruby-esp32", "picoruby", "build",
+                         "esp32-*", "lib", "libmruby.a")).each { |lib| FileUtils.rm_f(lib) }
+      File.write(digest_file, current)
     end
 
     # R2P2-ESP32のrakeタスク名。本家は2026年12月ごろから、`setup_esp32`等のタスク自体が

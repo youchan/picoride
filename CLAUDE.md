@@ -1826,3 +1826,17 @@ esp32c3でquadは400)/CDNをnpmのローカルコピーに差し替えたPlaywri
 (esp32でQuadのみ表示、c3では非表示、s3でOctalを保存→再表示、esp32へ切替で
 「使わない」に戻る)。**実機と、PSRAM有効での`idf.py build`は未検証**(この環境では
 ESP-IDFのイメージを取得できない)。
+
+## プロジェクトのmrbgemを変えても差分ビルドでファームに入らない問題(ESP32)
+
+R2P2-ESP32の`components/picoruby-esp32/CMakeLists.txt`は、libmruby.aを作る`rake`を
+`DEPENDS ${MRUBY_CONFIG_STRING} ${CUSTOM_MRBGEM_FILES}`(本家のbuild_configと
+R2P2-ESP32直下の`mrbgems/`)が変わったときしか走らせない。picorideのgem
+(プロジェクトの`mrbgems/`)と`build_config.rb`は`PROJECT_BUILD_CONFIG`のフック経由で
+読まれるだけでCMakeからは見えないので、gemを追加・編集しても`ninja`は
+「何もすることがない」と判断し、**ビルドは成功するのに古いlibmruby.aがリンクされる**
+(T-Watch用プロジェクトでPCF8563のgemを足したときに踏んだ。ビルドログに
+`PicoRuby build`が出ないのが目印)。`server.rb`の`invalidate_libmruby_if_gems_changed`が、
+生成したbuild_configと`mrbgems/`以下の中身のSHA256を状態ディレクトリの
+`.picoride-libmruby-inputs`に覚えておき、変わっていたら`esp32-*/lib/libmruby.a`を
+消してから`idf.py build`する(rake自体は差分ビルドなので全部作り直しにはならない)。
