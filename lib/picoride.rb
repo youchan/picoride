@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "picoride/version"
+require_relative "picoride/builder_image"
 
 module Picoride
   class Error < StandardError; end

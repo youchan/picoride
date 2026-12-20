@@ -46,9 +46,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # pico-sdk はイメージに焼き込む。picoruby の rake タスク(r2p2:check_pico_sdk)は
 # PICO_SDK_PATH の pico-sdk が `git describe --tags --exact-match` で
 # picoruby 側の PICO_SDK_TAG(mrbgems/picoruby-r2p2/r2p2_config.rb)と一致することを
-# 要求する。picoruby 側が SDK のバージョンを上げたらビルドがその旨のエラーで
-# 止まるので、そのときは --build-arg PICO_SDK_VERSION=<新しいタグ> でイメージを
-# 作り直す。
+# 要求する。picoride のサーバーはプロジェクトのチェックアウトからその値を読んで
+# picoride-builder-pico:sdk-<バージョン> を使うので、picoruby 側が SDK を上げたら
+# --build-arg PICO_SDK_VERSION=<新しいタグ> でそのバージョンのイメージを作って
+# 公開する(rake "docker:push[pico,<タグ>]")。既定値は
+# lib/picoride/builder_image.rb の DEFAULT_VERSIONS と揃える。
 ARG PICO_SDK_VERSION=2.3.0
 RUN git clone --depth 1 --branch "${PICO_SDK_VERSION}" \
       --recurse-submodules --shallow-submodules \

@@ -17,52 +17,55 @@ the firmware builds, so you need Docker installed and running.
 gem install picoride   # or: bundle install (when working from a clone)
 ```
 
-The builder images are published on Docker Hub, one per target family:
+The builder images are published on Docker Hub, one per target family and
+toolchain version:
 
-| Target (Settings dialog)                | Image                                       |
-|-----------------------------------------|---------------------------------------------|
-| `esp32*`                                | `youchan/picoride-builder-esp32:<version>`  |
-| `pico` / `pico_w` / `pico2` / `pico2_w` | `youchan/picoride-builder-pico:<version>`   |
+| Target (Settings dialog)                | Image                                                  |
+|-----------------------------------------|--------------------------------------------------------|
+| `esp32*`                                | `youchan/picoride-builder-esp32:idf-<ESP-IDF version>` |
+| `pico` / `pico_w` / `pico2` / `pico2_w` | `youchan/picoride-builder-pico:sdk-<pico-sdk version>` |
 
-`<version>` is the picoride gem version, so a given gem always uses the image it
-was tested with. You don't need to do anything up front: the first build pulls
-the image automatically (progress shows up in the build log; it's a few GB).
-To fetch it ahead of time:
+The tag is not tied to the picoride gem version. Each project gets its own
+checkout of R2P2-ESP32 (ESP32) or picoruby (Pico), and that checkout decides
+which toolchain it needs. On every build, picoride reads the required version
+from the checkout and uses the matching image:
 
-```bash
-docker pull youchan/picoride-builder-pico:0.1.0
-docker pull youchan/picoride-builder-esp32:0.1.0
-```
+- ESP32: `ARG ESP_IDF_DOCKER_TAG=...` in R2P2-ESP32's `docker/Dockerfile`
+- Pico: `PICO_SDK_TAG = "..."` in picoruby's `mrbgems/picoruby-r2p2/r2p2_config.rb`
 
-(`rake docker:images` prints the exact names for your version.)
+If it can't read the version, it falls back to `DEFAULT_VERSIONS` in
+`lib/picoride/builder_image.rb`. The first line of the build log says which
+image was picked and why. You don't need to do anything up front: if the image
+isn't on your machine, the build pulls it automatically (progress shows up in
+the build log; it's a few GB).
 
 To use a locally built image instead, set `PICORIDE_ESP32_BUILDER_IMAGE` /
-`PICORIDE_PICO_BUILDER_IMAGE` to its name. If the pull fails (offline, or an
-unreleased version), the build log tells you the `docker build` command to run;
-the Dockerfiles live in `docker/esp32` and `docker/pico` (also inside the
-installed gem).
-
-If PicoRuby bumps its required pico-sdk version, the Pico build stops with
-"pico-sdk X is not checked out!". Until a new picoride release ships an updated
-image, build one yourself with
-`docker build --build-arg PICO_SDK_VERSION=X -t my-pico-builder docker/pico`
-and point `PICORIDE_PICO_BUILDER_IMAGE=my-pico-builder` at it.
+`PICORIDE_PICO_BUILDER_IMAGE` to its name. If the pull fails (offline, or no
+image has been published for that toolchain version yet), the build log prints
+the `docker build --build-arg ...` command to build it yourself; the
+Dockerfiles live in `docker/esp32` and `docker/pico` (also inside the installed
+gem).
 
 ### Publishing the builder images (maintainers)
 
-Pushing a `v*` tag runs `.github/workflows/docker.yml`, which builds both
-images for `linux/amd64` and `linux/arm64` and pushes `:<version>` and
-`:latest`. The tag must match `Picoride::VERSION`. It needs the repository
-secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token
-with Read & Write). It can also be run by hand from the Actions tab.
+`.github/workflows/docker.yml` runs every day. It runs `rake docker:missing`
+to look up the versions upstream (R2P2-ESP32 / picoruby default branches)
+requires right now, and builds and pushes (`linux/amd64` and `linux/arm64`)
+any that aren't on Docker Hub yet. So when upstream bumps ESP-IDF or pico-sdk,
+the image usually shows up within a day, with no picoride release needed. It
+can also be run by hand from the Actions tab, optionally with a family and
+version to rebuild one image. It needs the repository secrets
+`DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (a Docker Hub access token with
+Read & Write).
 
-To publish from your own machine instead:
+From your own machine:
 
 ```bash
+rake docker:required                 # what upstream requires now, and whether it's published
 docker login
-rake docker:push            # both families, multi-arch
-rake docker:push[pico]      # just one
-rake docker:build           # local build only (current architecture)
+rake "docker:push[pico,2.4.0]"       # build multi-arch and push one image
+rake docker:push                     # both families at DEFAULT_VERSIONS
+rake "docker:build[esp32,v5.5.4]"    # local build only (current architecture)
 ```
 
 These tasks live in `rakelib/docker.rake`, which is not shipped in the gem.
