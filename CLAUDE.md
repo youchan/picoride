@@ -1774,3 +1774,43 @@ pullを挟まずにPicoのビルドが最後まで通ること/Rakeタスクが�
 確認できたのは、`BuilderImage`の単体テスト(`ruby test/picoride/builder_image_test.rb`)、
 upstreamの実ファイルから`v5.5.4` / `2.3.0`が読めること(`rake docker:required`)、
 サーバーが組み立てる`docker run`コマンドの中身まで。
+
+## PSRAM設定と、home/・lib/ の .mrb へのビルド時コンパイル(ESP32)
+
+T-Watch 2020(素のESP32、ESP32-D0WDQ6)で、ビルドしたファームが`Loading app.rb`の
+直後に`Fatal error: Out of memory.`(mruby/cの`alloc.c`。VMのヒーププールが尽きた)で
+リセットを繰り返した。**`app.rb`が空でも起きた**。公式インストーラーのファームで
+動いたのは`/home/app.rb`が無く`load`自体が走らないため。原因:
+
+- FemtoRubyのヒープは`picoruby-esp32.c`の`HEAP_SIZE`で、PSRAM無しだと**100KB**
+  (PicoRubyは172KB、`CONFIG_SPIRAM`があれば1MBをPSRAM上に確保)
+- `load '/home/app.rb'`は実機上でPrismを動かしてコンパイルする(`MRC_CUSTOM_ALLOC`で
+  コンパイラも同じプールから取る)。空ファイルでもコンパイラの初期化だけで溢れる
+
+対策を2つ入れた:
+
+1. **設定に「PSRAM」を追加**(`psram`: `nil`/`"quad"`/`"octal"`、`project.toml`にも保存)。
+   R2P2-ESP32の`sdkconfigs/spiram_quad`・`sdkconfigs/spiram`(Octal、S3向け)を
+   `SDKCONFIG_DEFAULTS`に足す。選べるのは`PSRAM_TARGETS`(esp32はquadのみ、
+   esp32s3はquad/octal。フロントの`ProjectSettingsDialog::PSRAM_TARGETS`と二重管理)。
+   USB Consoleと同じく「今のsdkconfigの中身(`sdkconfig_state`)と設定が食い違うときだけ
+   sdkconfigを消して作り直す」方式を、USB Console・PSRAMの組で判定するよう一般化した
+   (`sdkconfig_has_usb_console?`は`sdkconfig_state`に置き換え)
+2. **ビルド時に`storage/home`・`storage/lib`の`.rb`を`.mrb`にコンパイルして置き換える**
+   (`ESP32_COMPILE_STORAGE_COMMAND`、コンテナ内で`idf.py build`の前に実行)。
+   `main_task.rb`は`/home/app.mrb`を`/home/app.rb`より優先し、`require`も`.mrb`→`.rb`の
+   順で探すので、実機ではコンパイラが動かない。構文エラーはビルドログに出て
+   ビルド失敗になる。mrbcはR2P2-ESP32自身が`main_task.rb`のコンパイルに使う
+   `components/picoruby-esp32/picoruby/bin/mrbc`(無ければ`build_config/mrbc.rb`で作る。
+   Picoと同じ手)。出力は`RITE0400`
+   - Picoはストレージをビルドに含めない(ターミナルからアップロード)ので対象外。
+     Pico側も同じ問題が出たら、アップロード時のコンパイルを検討する
+
+検証: 本物の`bin/mrbc`をupstreamのチェックアウトでビルドして空ファイル・通常ファイルの
+コンパイルと構文エラー時の終了コード1を確認/コマンドを偽mrbcで実行して、空白入りの
+パス・サブディレクトリ・.rb以外のファイルが正しく扱われることを確認/`sdkconfig_state`と
+組み立てるビルドコマンドの組み合わせ/`POST /api/project/config`の検証(esp32でoctal・
+esp32c3でquadは400)/CDNをnpmのローカルコピーに差し替えたPlaywrightで設定ダイアログ
+(esp32でQuadのみ表示、c3では非表示、s3でOctalを保存→再表示、esp32へ切替で
+「使わない」に戻る)。**実機と、PSRAM有効での`idf.py build`は未検証**(この環境では
+ESP-IDFのイメージを取得できない)。

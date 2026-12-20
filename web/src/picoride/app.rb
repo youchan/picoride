@@ -84,6 +84,7 @@ module PicoRIDE
         settings_platform: nil,
         settings_vm: '',
         settings_usb_console: false,
+        settings_psram: '',
         platform_status: 'idle',
         platform_log: '',
         platform_log_offset: 0,
@@ -99,7 +100,7 @@ module PicoRIDE
     end
 
     def default_project_config
-      { 'platform' => nil, 'vm' => nil, 'usb_console' => false }
+      { 'platform' => nil, 'vm' => nil, 'usb_console' => false, 'psram' => nil }
     end
 
     def component_mounted
@@ -178,15 +179,19 @@ module PicoRIDE
             platform: state[:settings_platform],
             vm: state[:settings_vm],
             usb_console: state[:settings_usb_console],
+            psram: state[:settings_psram],
             # ターゲットを切り替えて今のVMが選べなくなった(例: pico2でPicoRubyを
             # 選んでからpicoへ変えた)ら、VMをデフォルトに戻す。
             on_platform_change: ->(platform) {
               vm = state[:settings_vm]
               vm = '' unless ProjectSettingsDialog.vm_allowed?(platform, vm)
-              patch(settings_platform: platform, settings_vm: vm)
+              psram = state[:settings_psram]
+              psram = '' unless ProjectSettingsDialog.psram_allowed?(platform, psram)
+              patch(settings_platform: platform, settings_vm: vm, settings_psram: psram)
             },
             on_vm_change: ->(vm) { patch(settings_vm: vm) },
             on_usb_console_change: ->(enabled) { patch(settings_usb_console: enabled) },
+            on_psram_change: ->(psram) { patch(settings_psram: psram) },
             on_save: -> { save_project_settings },
             on_cancel: -> { patch(settings_dialog_open: false) }
           )
@@ -1354,7 +1359,8 @@ module PicoRIDE
           project_config: {
             'platform' => value_of(data, 'platform'),
             'vm' => value_of(data, 'vm'),
-            'usb_console' => truthy?(value_of(data, 'usb_console'))
+            'usb_console' => truthy?(value_of(data, 'usb_console')),
+            'psram' => value_of(data, 'psram')
           }
         )
       end
@@ -1596,7 +1602,8 @@ module PicoRIDE
         settings_dialog_open: true,
         settings_platform: value_of(config, 'platform'),
         settings_vm: value_of(config, 'vm').to_s,
-        settings_usb_console: truthy?(value_of(config, 'usb_console'))
+        settings_usb_console: truthy?(value_of(config, 'usb_console')),
+        settings_psram: value_of(config, 'psram').to_s
       )
     end
 
@@ -1604,13 +1611,14 @@ module PicoRIDE
       platform = state[:settings_platform]
       vm = state[:settings_vm].to_s.empty? ? nil : state[:settings_vm]
       usb_console = state[:settings_usb_console]
+      psram = state[:settings_psram].to_s.empty? ? nil : state[:settings_psram]
 
-      payload = { platform: platform, vm: vm, usb_console: usb_console }
+      payload = { platform: platform, vm: vm, usb_console: usb_console, psram: psram }
       Funicular::HTTP.post('/api/project/config', payload) do |response|
         if response.ok
           patch(
             settings_dialog_open: false,
-            project_config: { 'platform' => platform, 'vm' => vm, 'usb_console' => usb_console },
+            project_config: { 'platform' => platform, 'vm' => vm, 'usb_console' => usb_console, 'psram' => psram },
             status: 'プロジェクト設定を保存しました',
             status_kind: 'ok'
           )

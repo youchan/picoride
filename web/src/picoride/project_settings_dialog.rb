@@ -12,6 +12,7 @@
 #
 # 他のパネルと同じく表示専用。値の変更/保存/キャンセルは
 # props[:on_platform_change] / props[:on_vm_change] / props[:on_usb_console_change] /
+# props[:on_psram_change] /
 # props[:on_save] / props[:on_cancel] 経由で親(EditorApp)に委譲する。
 #
 # ターゲットはESP32系とRaspberry Pi Pico系の2ファミリーに分かれていて、
@@ -56,6 +57,20 @@ module PicoRIDE
       'pico2_w' => ['femtoruby', 'picoruby']
     }.freeze
 
+    # PSRAMの設定(R2P2-ESP32/sdkconfigs/spiram_quad・spiram)。空文字は「使わない」。
+    # PSRAMを有効にするとVMのヒープがPSRAM上の1MBになる(内蔵RAMだけだとFemtoRubyは
+    # 100KB)。サーバー側のPSRAM_TARGETSと一致させる。
+    PSRAM_OPTIONS = [
+      ['', '使わない'],
+      ['quad', 'Quad SPI'],
+      ['octal', 'Octal SPI']
+    ].freeze
+
+    PSRAM_TARGETS = {
+      'esp32' => ['quad'],
+      'esp32s3' => ['quad', 'octal']
+    }.freeze
+
     PICO_NOTE = 'ビルドするとUF2ファイルができます。BOOTSELボタンを押しながらPicoをUSB接続し、' +
                 '現れたドライブ(RPI-RP2 / RP2350)へコピーすると書き込めます。' +
                 'app/ はターミナルタブの「app/ をアップロード」で転送してください。'
@@ -74,6 +89,13 @@ module PicoRIDE
       PICO_BOARD_VMS[platform.to_s].include?(vm.to_s)
     end
 
+    # そのターゲットで選べるPSRAM設定かどうか(空文字=使わないは常に可)。
+    def self.psram_allowed?(platform, psram)
+      return true if psram.to_s.empty?
+
+      (PSRAM_TARGETS[platform.to_s] || []).include?(psram.to_s)
+    end
+
     def render
       div(class: 'dialog-overlay') do
         div(class: 'dialog settings-dialog') do
@@ -85,6 +107,7 @@ module PicoRIDE
               render_pico_note
             else
               render_usb_console_checkbox
+              render_psram_select if PSRAM_TARGETS.key?(props[:platform].to_s)
             end
           end
           div(class: 'dialog-actions') do
@@ -129,7 +152,31 @@ module PicoRIDE
       on_usb_console_change.call(truthy?(node[:checked])) if on_usb_console_change
     end
 
+    def handle_psram_change(event)
+      node = refs[:psram_select]
+      return unless node
+      on_psram_change = props[:on_psram_change]
+      on_psram_change.call(node[:value].to_s) if on_psram_change
+    end
+
     private
+
+    def render_psram_select
+      label(class: 'build-option') do
+        span { 'PSRAM' }
+        tag(:select, ref: :psram_select, onchange: :handle_psram_change) do
+          PSRAM_OPTIONS.each do |value, label_text|
+            next unless ProjectSettingsDialog.psram_allowed?(props[:platform], value)
+
+            if value == props[:psram].to_s
+              tag(:option, value: value, selected: true) { label_text }
+            else
+              tag(:option, value: value) { label_text }
+            end
+          end
+        end
+      end
+    end
 
     def render_platform_select
       label(class: 'build-option') do
