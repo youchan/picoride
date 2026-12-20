@@ -93,7 +93,12 @@ module PicoRIDE
     def self.psram_allowed?(platform, psram)
       return true if psram.to_s.empty?
 
-      (PSRAM_TARGETS[platform.to_s] || []).include?(psram.to_s)
+      psram_options_for(platform).include?(psram.to_s)
+    end
+
+    # ターゲット未選択はサーバー側と同じくesp32扱い(DEFAULT_PLATFORM_FAMILY)。
+    def self.psram_options_for(platform)
+      PSRAM_TARGETS[platform.to_s.empty? ? 'esp32' : platform.to_s] || []
     end
 
     def render
@@ -107,7 +112,7 @@ module PicoRIDE
               render_pico_note
             else
               render_usb_console_checkbox
-              render_psram_select if PSRAM_TARGETS.key?(props[:platform].to_s)
+              render_psram_select unless ProjectSettingsDialog.psram_options_for(props[:platform]).empty?
             end
           end
           div(class: 'dialog-actions') do
