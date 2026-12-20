@@ -18,7 +18,14 @@
 # git clone・build_config.rbフックのパッチ・idf_component.ymlのバージョン固定は、
 # ホスト側のRubyコードがそのstate_dirを初めて使うときに行う。イメージビルド時の
 # `RUN`では実行できないため)。
-FROM espressif/idf:v5.5.1
+# ESP-IDFのバージョンはR2P2-ESP32側が決める(公式の docker/Dockerfile の
+# ARG ESP_IDF_DOCKER_TAG)。picorideのサーバーはプロジェクトのチェックアウトから
+# その値を読んで picoride-builder-esp32:idf-<バージョン> を使うので、upstream が
+# 上げたら --build-arg ESP_IDF_VERSION=<新しいタグ> でそのバージョンのイメージを
+# 作って公開する(rake "docker:push[esp32,<タグ>]")。既定値は
+# lib/picoride/builder_image.rb の DEFAULT_VERSIONS と揃える。
+ARG ESP_IDF_VERSION=v5.5.4
+FROM espressif/idf:${ESP_IDF_VERSION}
 
 SHELL ["/bin/bash", "-c"]
 

@@ -10,6 +10,7 @@ require_relative "background_job"
 require_relative "r2p2_state"
 require_relative "project_store"
 require_relative "version"
+require_relative "builder_image"
 
 module Picoride
   class Server < Sinatra::Base
@@ -95,25 +96,20 @@ module Picoride
     # 作られたプロジェクトの挙動を変えないため)。
     DEFAULT_PLATFORM_FAMILY = "esp32"
 
-    # ファミリーごとのビルド専用イメージ(docker/esp32/Dockerfile・docker/pico/Dockerfile)。
-    # Docker Hubの `youchan/picoride-builder-{esp32,pico}:<gemのバージョン>`
-    # (接頭辞は version.rb の BUILDER_IMAGE_PREFIX)。自分でビルドしたイメージを
-    # 使いたい場合は環境変数で丸ごと上書きできる(ESP32側は旧来の
-    # PICORUBY_BUILDER_IMAGEも引き続き効く)。手元に無ければビルド開始時に自動で
-    # `docker pull`する(builder_image_pull_command)ので、gemを使う人が
-    # Dockerfileからイメージをビルドする必要はない。
+    # ファミリーごとのビルド専用イメージ(docker/esp32/Dockerfile・docker/pico/Dockerfile)は
+    # BuilderImage.resolve が決める。タグはgemのバージョンではなくツールチェインの
+    # バージョン(`youchan/picoride-builder-pico:sdk-2.3.0`等)で、どのバージョンを使うかは
+    # ビルドのたびにプロジェクトのチェックアウト(R2P2-ESP32 / picoruby)から読む
+    # (builder_image.rb参照)。環境変数 PICORIDE_{ESP32,PICO}_BUILDER_IMAGE で丸ごと
+    # 上書きできる(ESP32側は旧来の PICORUBY_BUILDER_IMAGE も効く)。手元に無ければ
+    # ビルド開始時に自動で`docker pull`する(builder_image_pull_command)。
     #
     # イメージの公開(タグ一覧・push)はgemに含めない rakelib/docker.rake の担当。
-    BUILDER_IMAGES = {
-      "esp32" => ENV["PICORIDE_ESP32_BUILDER_IMAGE"] || ENV["PICORUBY_BUILDER_IMAGE"] ||
-                 "#{BUILDER_IMAGE_PREFIX}-esp32:#{VERSION}",
-      "pico" => ENV["PICORIDE_PICO_BUILDER_IMAGE"] || "#{BUILDER_IMAGE_PREFIX}-pico:#{VERSION}"
-    }.freeze
 
     # pullできなかったとき(未公開のバージョン・オフライン等)に案内する、
     # 自分でビルドする場合のDockerfileのディレクトリ。docker/ はgemにも
     # 同梱されるので、gemとしてインストールした場合もこの絶対パスで案内できる。
-    BUILDER_DOCKERFILE_DIRS = BUILDER_IMAGES.keys.to_h do |family|
+    BUILDER_DOCKERFILE_DIRS = BuilderImage::FAMILIES.to_h do |family|
       [family, File.expand_path("../../docker/#{family}", __dir__)]
     end.freeze
 
@@ -878,7 +874,7 @@ module Picoride
       lines.join("\n") + "\n"
     end
 
-    # ビルド専用コンテナ(ファミリーごとのBUILDER_IMAGES)を使い捨てで起動し、
+    # ビルド専用コンテナ(BuilderImage.resolveが選ぶイメージ)を使い捨てで起動し、
     # その中でinner_cmdを実行するコマンド文字列を組み立てる。state_dir(プロジェクト
     # ごとのビルド状態。ESP32ならR2P2-ESP32、Picoならpicoruby本体)を
     # CONTAINER_STATE_MOUNTS[family]に、project_root(mrbgems/やhome/を含む
@@ -909,36 +905,49 @@ module Picoride
         "chown -R #{chown_target} #{Shellwords.escape(state_mount)}; " \
         "exit $exit_code"
 
-      "#{builder_image_pull_command(family)}" \
+      image = BuilderImage.resolve(family, state_dir)
+
+      "#{builder_image_pull_command(family, image)}" \
         "docker run --rm " \
         "-v #{Shellwords.escape(state_dir)}:#{state_mount} " \
         "-v #{Shellwords.escape(project_dir)}:#{CONTAINER_PROJECT_MOUNT} " \
-        "#{Shellwords.escape(BUILDER_IMAGES.fetch(family))} " \
+        "#{Shellwords.escape(image[:image])} " \
         "bash -c #{Shellwords.escape(full_inner_cmd)}"
     end
 
-    # ファミリーのビルド用イメージがローカルに存在するかどうか。
-    def builder_image_available?(family)
-      system("docker", "image", "inspect", BUILDER_IMAGES.fetch(family), out: File::NULL, err: File::NULL)
+    # ビルド用イメージがローカルに存在するかどうか。
+    def builder_image_available?(image_name)
+      system("docker", "image", "inspect", image_name, out: File::NULL, err: File::NULL)
     end
 
-    # イメージが手元に無ければ、docker runの前に`docker pull`するコマンド片を返す
-    # (あれば空文字)。以前は「イメージが無ければ500エラーでdocker buildを案内する」
-    # だったが、Docker Hubにイメージを公開したことで、初回ビルド時に自動で取ってくる
-    # ようにした。pullはBackgroundJobの中で走るので、進捗はビルドログにそのまま出る
-    # (数GBあるのでHTTPリクエストの中で同期的にpullするとタイムアウトしてしまう)。
-    # pullに失敗したら(未公開のバージョン・オフライン等)、自分でビルドする方法を
-    # ログに出して終了する。
-    def builder_image_pull_command(family)
-      return "" if builder_image_available?(family)
+    # どのイメージを使うか(とその理由)をビルドログの先頭に出し、イメージが手元に
+    # 無ければdocker runの前に`docker pull`するコマンド片を返す。pullはBackgroundJobの
+    # 中で走るので、進捗はビルドログにそのまま出る(数GBあるのでHTTPリクエストの中で
+    # 同期的にpullするとタイムアウトしてしまう)。pullに失敗したら(そのツールチェインの
+    # イメージが未公開・オフライン等)、自分でビルドする方法をログに出して終了する。
+    def builder_image_pull_command(family, image)
+      name = image[:image]
+      reason =
+        case image[:source]
+        when :env then "環境変数で指定"
+        when :checkout then "#{BuilderImage::REQUIREMENT_FILES.fetch(family)} の要求バージョン #{image[:version]}"
+        else "要求バージョンを読めなかったので既定の #{image[:version]}"
+        end
+      cmd = "echo #{Shellwords.escape("==> ビルド用イメージ: #{name}(#{reason})")}; "
+      return cmd if builder_image_available?(name)
 
-      image = Shellwords.escape(BUILDER_IMAGES.fetch(family))
-      found_msg = Shellwords.escape("==> ビルド用イメージ #{BUILDER_IMAGES.fetch(family)} が手元に無いので " \
-        "docker pull します(初回のみ。数GBあるので時間がかかります)")
-      fail_msg = Shellwords.escape("==> docker pull に失敗しました。ネットワークを確認するか、" \
-        "自分でビルドしてください: docker build -t #{BUILDER_IMAGES.fetch(family)} " \
-        "#{BUILDER_DOCKERFILE_DIRS.fetch(family)}")
-      "echo #{found_msg}; docker pull #{image} || { echo #{fail_msg}; exit 1; }; "
+      build_hint =
+        if image[:version]
+          "docker build --build-arg #{BuilderImage::BUILD_ARGS.fetch(family)}=#{image[:version]} " \
+            "-t #{name} #{BUILDER_DOCKERFILE_DIRS.fetch(family)}"
+        else
+          "docker build -t #{name} #{BUILDER_DOCKERFILE_DIRS.fetch(family)}"
+        end
+      found_msg = "==> #{name} が手元に無いので docker pull します(初回のみ。数GBあるので時間がかかります)"
+      fail_msg = "==> docker pull に失敗しました。このバージョンのイメージがまだ公開されていないか、" \
+        "ネットワークに繋がっていません。自分でビルドする場合: #{build_hint}"
+      "#{cmd}echo #{Shellwords.escape(found_msg)}; " \
+        "docker pull #{Shellwords.escape(name)} || { echo #{Shellwords.escape(fail_msg)}; exit 1; }; "
     end
 
     # R2P2State.ensure_checkout / ensure_pico_checkout は git clone 等に失敗すると

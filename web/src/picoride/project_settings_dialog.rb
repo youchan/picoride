@@ -16,7 +16,7 @@
 #
 # ターゲットはESP32系とRaspberry Pi Pico系の2ファミリーに分かれていて、
 # どちらを選んだかでサーバー側のビルド用Dockerイメージ・ビルド手順が切り替わる
-# (lib/picoride/server.rb の PLATFORM_FAMILIES / BUILDER_IMAGES)。
+# (lib/picoride/server.rb の PLATFORM_FAMILIES / BuilderImage)。
 # Picoでは「USB Console」はESP32専用の設定なので出さず、VMはボードによって
 # 選べるものが違う(RP2040のpico/pico_wはFemtoRubyのみ)。
 module PicoRIDE

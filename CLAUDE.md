@@ -1687,6 +1687,10 @@ IDEは`prod`だけ使う。成果物は `build/r2p2/{vm}/{board}/prod/R2P2-*.uf2
 
 ## ビルド用イメージをDocker Hubで配布する
 
+**タグの付け方・公開のきっかけは次節「ビルダーのバージョンをupstreamの要求に追従させる」で
+変わった(gemのバージョン → ツールチェインのバージョン)。この節のうちタグと公開手順の
+記述は古い。**
+
 「イメージをDocker Hubにpushしておいて、gemを使う人でも`docker pull`すれば
 使えるようにしたい」という要望で追加した。
 
@@ -1731,3 +1735,42 @@ IDEは`prod`だけ使う。成果物は `build/r2p2/{vm}/{board}/prod/R2P2-*.uf2
 (この環境ではDocker Hubに繋がらないため失敗側だけ確認)/イメージがあるときは
 pullを挟まずにPicoのビルドが最後まで通ること/Rakeタスクが組み立てる
 `docker build`・`docker buildx build`のコマンド(`sh`を差し替えて確認)。
+
+## ビルダーのバージョンをupstreamの要求に追従させる
+
+前節ではイメージのタグをgemのバージョンにしていたが、実際に合わせるべき相手はgemでは
+なく、プロジェクトごとにcloneしている R2P2-ESP32 / picoruby だった(どちらも
+`--depth 1`でデフォルトブランチのHEADを取るので、upstreamがツールチェインを上げると
+古いイメージのままビルドが壊れる)。実際、この変更の時点で R2P2-ESP32 の
+`docker/Dockerfile` は `ESP_IDF_DOCKER_TAG=v5.5.4` を要求しているのに、こちらの
+イメージは `espressif/idf:v5.5.1` だった。「gemのバージョンとビルダーのバージョンは
+あまり関係ない。ビルダーとPicoRuby側のバージョンを合わせたい」というフィードバックで、
+次の形にした:
+
+- **タグ = ツールチェインのバージョン**(`lib/picoride/builder_image.rb`、
+  `Picoride::BuilderImage`): `picoride-builder-esp32:idf-v5.5.4`、
+  `picoride-builder-pico:sdk-2.3.0`。Dockerfileは`ARG ESP_IDF_VERSION` /
+  `ARG PICO_SDK_VERSION`で受け取る(ESP32側は`FROM`の前に`ARG`を置いた)
+- **使うイメージはビルドのたびにチェックアウトから決める**(`BuilderImage.resolve`):
+  ESP32は`<state>/docker/Dockerfile`の`ARG ESP_IDF_DOCKER_TAG=`(無ければ
+  `FROM espressif/idf:`)、Picoは`<state>/mrbgems/picoruby-r2p2/r2p2_config.rb`の
+  `PICO_SDK_TAG`。読めなければ`DEFAULT_VERSIONS`(Dockerfileの`ARG`の既定値と揃える)。
+  環境変数での上書き(`PICORIDE_{ESP32,PICO}_BUILDER_IMAGE`、旧`PICORUBY_BUILDER_IMAGE`)は
+  そのまま。`builder_image_pull_command`がビルドログの先頭に「どのイメージを、なぜ選んだか」
+  を出し、pull失敗時は`--build-arg`付きの`docker build`コマンドを案内する
+- **公開は「upstreamが要求していて未公開のもの」を毎日作る**(`.github/workflows/docker.yml`):
+  `rake docker:missing`がupstreamのデフォルトブランチの要求ファイルを
+  raw.githubusercontent.comから取り、`docker buildx imagetools inspect`で未公開のものを
+  JSONで返す。それをmatrixにしてビルド・pushする。`v*`タグのpushでは動かなくなった
+  (gemのリリースとイメージの公開は無関係)。手動実行ではfamily/versionを指定して
+  作り直せる。`:latest`は付けない(複数バージョンが並ぶので意味が無い)
+- Rakeタスクは`docker:{images,required,missing,tags,build,push}`。build/push/tagsは
+  `[family,version]`を取る
+- 要求ファイルから読んだバージョンはDockerのタグとシェルコマンドに入るので、
+  `VERSION_PATTERN`で文字種を制限している
+
+**未検証**: このセッションの環境にはDockerデーモンが無く、新しいDockerfile
+(ESP32の`ARG`→`FROM`、v5.5.4)での実際のイメージビルドとActionsの実行は確認できていない。
+確認できたのは、`BuilderImage`の単体テスト(`ruby test/picoride/builder_image_test.rb`)、
+upstreamの実ファイルから`v5.5.4` / `2.3.0`が読めること(`rake docker:required`)、
+サーバーが組み立てる`docker run`コマンドの中身まで。

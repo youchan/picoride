@@ -1,31 +1,41 @@
 # ビルド専用Dockerイメージ(docker/esp32・docker/pico)をビルドしてDocker Hubへpushする。
 #
-# - v* のタグ(例: v0.2.0)をpushすると、そのバージョンのイメージ
-#   <namespace>/picoride-builder-{esp32,pico}:<version> と :latest を公開する。
-#   タグとgemのバージョン(lib/picoride/version.rb)が食い違っていたら失敗させる
-#   (picoride gemは自分と同じバージョンのイメージをpullしに行くため)
-# - Actionsタブから手動実行(workflow_dispatch)もできる。この場合は
-#   version.rb のバージョンでpushする
+# イメージのタグはツールチェインのバージョン(lib/picoride/builder_image.rb):
+#   <namespace>/picoride-builder-esp32:idf-<ESP-IDFのタグ>
+#   <namespace>/picoride-builder-pico:sdk-<pico-sdkのタグ>
+# picoride のサーバーはプロジェクトのチェックアウト(R2P2-ESP32 / picoruby)が要求する
+# バージョンのタグをpullするので、upstream が要求バージョンを上げたらそのイメージを
+# 公開すればよい(gemのリリースとは無関係)。
+#
+# - 毎日(schedule)と手動実行(バージョン指定なし)では `rake docker:missing` で
+#   upstream の今の要求バージョンのうち未公開のものを調べ、それだけをビルドする
+# - 手動実行で family と version を指定すると、そのイメージを(公開済みでも)ビルドし直す
 #
 # 事前にリポジトリの Settings > Secrets and variables > Actions に
 #   DOCKERHUB_USERNAME : Docker Hubのユーザー名
 #   DOCKERHUB_TOKEN    : Docker Hubのアクセストークン(Read & Write)
-# を登録しておくこと。イメージ名・タグは rakelib/docker.rake(docker:tags)が
-# lib/picoride/version.rb の BUILDER_IMAGE_PREFIX と VERSION から決める。
+# を登録しておくこと。
 name: Publish builder images
 
 on:
-  push:
-    tags: ["v*"]
+  schedule:
+    - cron: "0 21 * * *" # 毎日 6:00 JST
   workflow_dispatch:
+    inputs:
+      family:
+        description: "esp32 or pico (empty = whatever upstream requires and isn't published)"
+        required: false
+        default: ""
+      version:
+        description: "toolchain version, e.g. v5.5.4 (ESP-IDF) or 2.3.0 (pico-sdk)"
+        required: false
+        default: ""
 
 jobs:
-  publish:
+  plan:
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        family: [esp32, pico]
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
     steps:
       - uses: actions/checkout@v4
 
@@ -33,16 +43,45 @@ jobs:
         with:
           ruby-version: "3.3"
 
-      - name: Resolve image tags
-        id: meta
+      - name: Decide what to build
+        id: plan
+        env:
+          FAMILY: ${{ github.event.inputs.family }}
+          VERSION: ${{ github.event.inputs.version }}
         run: |
-          version=$(ruby -Ilib -rpicoride/version -e 'print Picoride::VERSION')
-          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ "${GITHUB_REF_NAME}" != "v${version}" ]; then
-            echo "::error::tag ${GITHUB_REF_NAME} does not match Picoride::VERSION ${version}"
-            exit 1
+          if [ -n "${FAMILY}" ] && [ -n "${VERSION}" ]; then
+            matrix=$(ruby -rjson -e 'puts JSON.generate([{family: ENV["FAMILY"], version: ENV["VERSION"]}])')
+          else
+            matrix=$(rake docker:missing)
           fi
-          tags=$(rake "docker:tags[${{ matrix.family }}]")
+          echo "matrix=${matrix}" >> "$GITHUB_OUTPUT"
+          echo "To build: ${matrix}"
+
+  publish:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.3"
+
+      - name: Resolve image tag
+        id: meta
+        env:
+          FAMILY: ${{ matrix.family }}
+          VERSION: ${{ matrix.version }}
+        run: |
+          tags=$(rake "docker:tags[${FAMILY},${VERSION}]")
+          arg=$(ruby -Ilib -rpicoride/version -rpicoride/builder_image -e 'print Picoride::BuilderImage::BUILD_ARGS.fetch(ENV["FAMILY"])')
           echo "tags=${tags}" >> "$GITHUB_OUTPUT"
+          echo "build_arg=${arg}=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "Publishing: ${tags}"
 
       - uses: docker/setup-qemu-action@v3
@@ -59,6 +98,7 @@ jobs:
           context: docker/${{ matrix.family }}
           platforms: linux/amd64,linux/arm64
           push: true
+          build-args: ${{ steps.meta.outputs.build_arg }}
           tags: ${{ steps.meta.outputs.tags }}
           cache-from: type=gha,scope=${{ matrix.family }}
           cache-to: type=gha,mode=max,scope=${{ matrix.family }}
