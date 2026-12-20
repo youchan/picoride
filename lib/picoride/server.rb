@@ -176,7 +176,9 @@ module Picoride
       # 一度も設定したことがない)なら「何も設定されていない」扱い
       # (platform/vmはnil、usb_consoleはfalse)にする。
       def read_project_config
-        project_settings[project_root] || { "platform" => nil, "vm" => nil, "usb_console" => false }
+        { "psram" => nil }.merge(
+          project_settings[project_root] || { "platform" => nil, "vm" => nil, "usb_console" => false }
+        )
       end
 
       # path traversal (../ などによる範囲外アクセス) を防ぎつつ絶対パスに変換する
@@ -780,7 +782,15 @@ module Picoride
         json_error(400, "#{platform} では #{vm} を使えません(使えるVM: #{PICO_BOARD_VMS.fetch(platform).join(', ')})")
       end
 
-      config = { "platform" => platform, "vm" => vm, "usb_console" => payload["usb_console"] == true }
+      psram = payload["psram"]
+      psram = nil if psram == ""
+      if psram && !PSRAM_TARGETS.fetch(platform || "esp32", []).include?(psram)
+        json_error(400, "#{platform || 'esp32'} では PSRAM(#{psram})を使えません")
+      end
+
+      config = {
+        "platform" => platform, "vm" => vm, "usb_console" => payload["usb_console"] == true, "psram" => psram
+      }
       self.class.project_settings = project_settings.merge(project_root => config)
       ProjectStore.save(active: project_root, paths: known_projects, settings: project_settings)
 
@@ -987,18 +997,59 @@ module Picoride
     # 配布用のprodだけを使う(debugはUART経由のデバッグ出力等、開発者向け)。
     PICO_BUILD_MODE = "prod"
 
-    # 外部USB-UART変換チップを持たないボード向けの設定フラグメント
-    # (R2P2-ESP32/sdkconfigs/usb_console、README.md「Hardware-specific Configuration」参照)。
-    USB_CONSOLE_SDKCONFIG_DEFAULTS = "sdkconfig.defaults;sdkconfigs/usb_console"
+    # SDKCONFIG_DEFAULTS に足す設定フラグメント(R2P2-ESP32/sdkconfigs/、README.md
+    # 「Hardware-specific Configuration」参照)。
+    # - usb_console: 外部USB-UART変換チップを持たないボード向け
+    # - spiram_quad / spiram: PSRAM(Quad SPI / Octal SPI)。有効にすると
+    #   picoruby-esp32.c の HEAP_SIZE が 1MB(PSRAM上)になる。内蔵RAMだけだと
+    #   FemtoRubyのヒープは100KBしかなく、実機上で.rbをコンパイルするだけで
+    #   足りなくなる(T-Watch 2020で`Loading app.rb`の直後にOut of memoryになった)
+    USB_CONSOLE_SDKCONFIG = "sdkconfigs/usb_console"
+    PSRAM_SDKCONFIGS = { "quad" => "sdkconfigs/spiram_quad", "octal" => "sdkconfigs/spiram" }.freeze
 
-    # 現在の sdkconfig が USB Console設定でビルドされているかどうか。
-    # sdkconfigが無い(セットアップ直後、または一度もビルドしていない)場合はfalse扱い。
-    def sdkconfig_has_usb_console?(state_dir)
-      sdkconfig_path = File.join(state_dir, "sdkconfig")
-      return false unless File.file?(sdkconfig_path)
+    # ターゲットごとに選べるPSRAMの種類(フロントのProjectSettingsDialog::PSRAM_TARGETSと
+    # 一致させる)。ESP32はQuadのみ、ESP32-S3はモジュールによってQuad/Octal。
+    PSRAM_TARGETS = { "esp32" => ["quad"], "esp32s3" => ["quad", "octal"] }.freeze
 
-      File.foreach(sdkconfig_path).any? { |line| line.start_with?("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y") }
+    # 設定から SDKCONFIG_DEFAULTS の値を組み立てる。
+    def sdkconfig_defaults_for(usb_console:, psram:)
+      fragments = ["sdkconfig.defaults"]
+      fragments << USB_CONSOLE_SDKCONFIG if usb_console
+      fragments << PSRAM_SDKCONFIGS.fetch(psram) if psram
+      fragments.join(";")
     end
+
+    # 現在の sdkconfig が、どのUSB Console/PSRAM設定でビルドされているか。
+    # sdkconfigが無い(セットアップ直後、または一度もビルドしていない)場合は
+    # 「どちらも無し」扱い({usb_console: false, psram: nil})。
+    def sdkconfig_state(state_dir)
+      sdkconfig_path = File.join(state_dir, "sdkconfig")
+      return { usb_console: false, psram: nil } unless File.file?(sdkconfig_path)
+
+      lines = File.foreach(sdkconfig_path).map(&:chomp)
+      psram =
+        if lines.include?("CONFIG_SPIRAM=y")
+          lines.include?("CONFIG_SPIRAM_MODE_OCT=y") ? "octal" : "quad"
+        end
+      { usb_console: lines.include?("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"), psram: psram }
+    end
+
+    # ESP32のビルドで、プロジェクトのhome/・lib/(storage/home・storage/libにコピー済み)の
+    # .rbを.mrbにコンパイルして置き換えるシェルコマンド。実機上でソースをコンパイルすると
+    # (Prismがヒープを使うので)内蔵RAMだけのボードでは空のapp.rbでもOut of memoryに
+    # なるため、ビルド時にコンパイルしておく。main_task.rbは/home/app.mrbを
+    # /home/app.rbより優先してloadし、requireも.mrb→.rbの順に探すので、そのまま動く。
+    # 構文エラーもここで(ビルドログに)分かるようになる。
+    # mrbcはR2P2-ESP32自身もmain_task.rbのコンパイルに使う picoruby/bin/mrbc
+    # (VM非依存)。無ければ build_config/mrbc.rb で作る(Picoのビルドと同じ)。
+    ESP32_PICORUBY_DIR = "components/picoruby-esp32/picoruby"
+    ESP32_COMPILE_STORAGE_COMMAND =
+      "{ [ -x #{ESP32_PICORUBY_DIR}/bin/mrbc ] || " \
+      "( cd #{ESP32_PICORUBY_DIR} && MRUBY_CONFIG=build_config/mrbc.rb rake ); } && " \
+      "find storage/home storage/lib -name '*.rb' -type f -print0 | " \
+      "while IFS= read -r -d '' rb; do " \
+      "echo \"==> mrbc $rb\" && #{ESP32_PICORUBY_DIR}/bin/mrbc -o \"${rb%.rb}.mrb\" \"$rb\" && rm \"$rb\" || exit 1; " \
+      "done"
 
     # Picoのボード・VM設定(未指定VMは既定値)を解決する。不正な組み合わせなら400。
     def pico_board_and_vm!(config)
@@ -1119,24 +1170,26 @@ module Picoride
       end
 
       vm = project_config["vm"]
-      usb_console = project_config["usb_console"]
+      usb_console = project_config["usb_console"] == true
+      psram = project_config["psram"]
 
       build_cmd = +"idf.py build"
       build_cmd << " -DPICORB_VM=#{BUILD_VM_FLAGS[vm]}" if vm
 
       env_assignments = [prepare_project_build_config(root)]
+      compile = "#{ESP32_COMPILE_STORAGE_COMMAND} && "
 
-      if usb_console != sdkconfig_has_usb_console?(state_dir)
+      if sdkconfig_state(state_dir) != { usb_console: usb_console, psram: psram }
         # SDKCONFIG_DEFAULTS は sdkconfig ファイルが無いときにしか読まれない仕組みなので、
         # 現在の設定と要求された設定が食い違うときだけ sdkconfig を消してビルドし直す
         # (README.md「If you change SDKCONFIG_DEFAULTS, delete the sdkconfig file and
         # rebuild from scratch」参照。fullclean/deep_cleanでも消えないので明示的に消す)。
         # 値が変わらない限りはこのクリーンビルドを避け、従来通りの差分ビルドのままにする。
-        sdkconfig_defaults = usb_console ? USB_CONSOLE_SDKCONFIG_DEFAULTS : "sdkconfig.defaults"
+        sdkconfig_defaults = sdkconfig_defaults_for(usb_console: usb_console, psram: psram)
         env_assignments << "SDKCONFIG_DEFAULTS=#{Shellwords.escape(sdkconfig_defaults)}"
-        "rm -f sdkconfig && #{env_assignments.join(' ')} #{build_cmd}"
+        "#{compile}rm -f sdkconfig && #{env_assignments.join(' ')} #{build_cmd}"
       else
-        "#{env_assignments.join(' ')} #{build_cmd}"
+        "#{compile}#{env_assignments.join(' ')} #{build_cmd}"
       end
     end
 
