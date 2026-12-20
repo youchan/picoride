@@ -1140,6 +1140,17 @@ module Picoride
       end
     end
 
+    # R2P2-ESP32のrakeタスク名。本家は2026年12月ごろから、`setup_esp32`等のタスク自体が
+    # 「自前のDockerイメージ(r2p2-esp32-idf)を`docker run`してその中で`rake native:<task>`を
+    # 呼ぶ」ラッパーになった(rakelib/docker.rake)。picorideはもともとビルド用コンテナの
+    # 中でrakeを叩いているので、ラッパーを呼ぶとコンテナの中でさらにdockerを呼ぼうとして
+    # `docker: Permission denied`(exit 127)で失敗する。ESP-IDF入りの環境で直接動く
+    # 本体は`native:`側なので、それがあるチェックアウトでは`native:`を付けて呼ぶ。
+    # 古いチェックアウト(rakelib/docker.rakeが無い)では従来通りの名前のまま。
+    def esp32_rake_task(state_dir, task)
+      File.exist?(File.join(state_dir, "rakelib", "docker.rake")) ? "native:#{task}" : task
+    end
+
     # プラットフォーム(ターゲットチップ)セットアップの実行状態とログを返す。
     get "/api/platform" do
       content_type :json
@@ -1150,7 +1161,7 @@ module Picoride
     # バックグラウンドで実行する。ターゲット自体はリクエストでは受け取らず、
     # 設定ダイアログで保存された値を使う。
     #
-    # - ESP32: `rake setup_#{platform}`。deep_clean + setup(mrubyの再ビルド) +
+    # - ESP32: `rake setup_#{platform}`(新しいR2P2-ESP32では`native:setup_...`、esp32_rake_task参照)。deep_clean + setup(mrubyの再ビルド) +
     #   idf.py set-target という重い処理の直列実行(R2P2-ESP32/rakelib/setup.rake参照)。
     # - Pico: `rake r2p2:{vm}:{board}:clean`。Picoはボード×VMごとにビルド
     #   ディレクトリが分かれていてターゲット切り替えの準備は不要なので、
@@ -1178,7 +1189,7 @@ module Picoride
           board, vm = pico_board_and_vm!(project_config)
           "#{PICO_PREPARE_COMMAND} && rake r2p2:#{vm}:#{board}:clean"
         else
-          "rake setup_#{platform}"
+          "rake #{esp32_rake_task(state_dir, "setup_#{platform}")}"
         end
 
       started = PLATFORM_JOB.start(builder_docker_command(family, state_dir, root, inner_cmd))

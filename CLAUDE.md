@@ -1774,3 +1774,15 @@ pullを挟まずにPicoのビルドが最後まで通ること/Rakeタスクが�
 確認できたのは、`BuilderImage`の単体テスト(`ruby test/picoride/builder_image_test.rb`)、
 upstreamの実ファイルから`v5.5.4` / `2.3.0`が読めること(`rake docker:required`)、
 サーバーが組み立てる`docker run`コマンドの中身まで。
+
+## R2P2-ESP32本家のrakeタスクがDockerラッパーになった(`native:`)
+
+2026年12月ごろのR2P2-ESP32で、`rake setup_esp32`等のタスク自体が「本家の
+Dockerイメージ(`r2p2-esp32-idf`)を`docker run`して、その中で`rake native:<task>`を
+呼ぶ」ラッパーに変わった(`rakelib/docker.rake`)。picorideはもともとビルド用
+コンテナの中でrakeを叩くので、そのまま呼ぶとコンテナ内でdockerを呼ぼうとして
+`sh: 1: docker: Permission denied`(exit 127)で失敗する(T-Watch用プロジェクトで
+実際に踏んだ)。`server.rb`の`esp32_rake_task`で、チェックアウトに
+`rakelib/docker.rake`があれば`native:setup_esp32`のように`native:`を付けて呼ぶ。
+`idf.py build`は直接呼んでいるので影響を受けない。新しいチェックアウトで
+`native:setup_esp32` → `idf.py build`が通ることを確認済み。
