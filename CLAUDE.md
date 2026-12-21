@@ -1840,3 +1840,24 @@ R2P2-ESP32直下の`mrbgems/`)が変わったときしか走らせない。picor
 生成したbuild_configと`mrbgems/`以下の中身のSHA256を状態ディレクトリの
 `.picoride-libmruby-inputs`に覚えておき、変わっていたら`esp32-*/lib/libmruby.a`を
 消してから`idf.py build`する(rake自体は差分ビルドなので全部作り直しにはならない)。
+
+## Wi-Fi設定(USE_WIFI、ESP32)
+
+R2P2-ESP32はWi-Fiのネイティブコード(`ESP32::WiFi` / `Network::WiFi`)を既定ではビルドしない。
+環境変数`USE_WIFI`を付けてビルドしないと`ESP32::WiFi.init`が常に失敗する
+(`ESP32::WiFi.init failed. No ESP32 module is connected?`。T-WatchのNTP時計合わせで踏んだ)。
+プロジェクト設定に`wifi`(bool、`project.toml`にも保存、設定ダイアログのチェックボックス)を足し、
+ONなら`idf.py build`に`USE_WIFI=1`を付ける。
+
+- CMakeが`USE_WIFI`を読むのは構成時だけで、mrubyのオブジェクトも`-DUSE_WIFI`の有無のまま
+  使い回されるので、切り替えたときは`idf.py reconfigure`し、`picoruby/build/esp32-*`を消して
+  作り直す(`use_wifi_changed?`、状態ディレクトリの`.picoride-use-wifi`に前回の値を覚える)。
+  `POST /api/platform`(setup)はUSE_WIFI無しで構成し直すので、このマーカーを消す
+- 素のESP32でPSRAMと一緒に有効にすると`region iram0_0_seg overflowed by 7076 bytes`で
+  リンクに失敗した。Wi-FiドライバをIRAMに置く最適化(`CONFIG_ESP_WIFI_IRAM_OPT` /
+  `CONFIG_ESP_WIFI_RX_IRAM_OPT`)を切るフラグメントを`sdkconfigs/picoride_wifi`として
+  状態ディレクトリに書き出し、`SDKCONFIG_DEFAULTS`に足す(`WIFI_SDKCONFIG`)。
+  `sdkconfig_state`は`# CONFIG_ESP_WIFI_IRAM_OPT is not set`の有無でwifiを判定するので、
+  切り替えるとsdkconfigの作り直しになる
+- T-Watch(esp32 + PSRAM quad + Wi-Fi)でビルドが通ることを確認(app 1.78MB、2MBのパーティションに15%空き)。
+  実機での接続は未確認

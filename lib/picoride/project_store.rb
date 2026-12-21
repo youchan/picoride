@@ -69,7 +69,8 @@ module Picoride
           "platform" => value["platform"],
           "vm" => value["vm"],
           "usb_console" => value["usb_console"] == true,
-          "psram" => value["psram"]
+          "psram" => value["psram"],
+          "wifi" => value["wifi"] == true
         }
       end
 
@@ -102,6 +103,7 @@ module Picoride
           entry["vm"] = s["vm"] if s["vm"]
           entry["usb_console"] = true if s["usb_console"] == true
           entry["psram"] = s["psram"] if s["psram"]
+          entry["wifi"] = true if s["wifi"] == true
         end
         data[unique_name(path, used_names)] = entry
       end

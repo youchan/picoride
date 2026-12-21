@@ -85,6 +85,7 @@ module PicoRIDE
         settings_vm: '',
         settings_usb_console: false,
         settings_psram: '',
+        settings_wifi: false,
         platform_status: 'idle',
         platform_log: '',
         platform_log_offset: 0,
@@ -100,7 +101,7 @@ module PicoRIDE
     end
 
     def default_project_config
-      { 'platform' => nil, 'vm' => nil, 'usb_console' => false, 'psram' => nil }
+      { 'platform' => nil, 'vm' => nil, 'usb_console' => false, 'psram' => nil, 'wifi' => false }
     end
 
     def component_mounted
@@ -180,6 +181,7 @@ module PicoRIDE
             vm: state[:settings_vm],
             usb_console: state[:settings_usb_console],
             psram: state[:settings_psram],
+            wifi: state[:settings_wifi],
             # ターゲットを切り替えて今のVMが選べなくなった(例: pico2でPicoRubyを
             # 選んでからpicoへ変えた)ら、VMをデフォルトに戻す。
             on_platform_change: ->(platform) {
@@ -192,6 +194,7 @@ module PicoRIDE
             on_vm_change: ->(vm) { patch(settings_vm: vm) },
             on_usb_console_change: ->(enabled) { patch(settings_usb_console: enabled) },
             on_psram_change: ->(psram) { patch(settings_psram: psram) },
+            on_wifi_change: ->(enabled) { patch(settings_wifi: enabled) },
             on_save: -> { save_project_settings },
             on_cancel: -> { patch(settings_dialog_open: false) }
           )
@@ -1360,7 +1363,8 @@ module PicoRIDE
             'platform' => value_of(data, 'platform'),
             'vm' => value_of(data, 'vm'),
             'usb_console' => truthy?(value_of(data, 'usb_console')),
-            'psram' => value_of(data, 'psram')
+            'psram' => value_of(data, 'psram'),
+            'wifi' => truthy?(value_of(data, 'wifi'))
           }
         )
       end
@@ -1603,7 +1607,8 @@ module PicoRIDE
         settings_platform: value_of(config, 'platform'),
         settings_vm: value_of(config, 'vm').to_s,
         settings_usb_console: truthy?(value_of(config, 'usb_console')),
-        settings_psram: value_of(config, 'psram').to_s
+        settings_psram: value_of(config, 'psram').to_s,
+        settings_wifi: truthy?(value_of(config, 'wifi'))
       )
     end
 
@@ -1612,13 +1617,14 @@ module PicoRIDE
       vm = state[:settings_vm].to_s.empty? ? nil : state[:settings_vm]
       usb_console = state[:settings_usb_console]
       psram = state[:settings_psram].to_s.empty? ? nil : state[:settings_psram]
+      wifi = state[:settings_wifi] == true
 
-      payload = { platform: platform, vm: vm, usb_console: usb_console, psram: psram }
+      payload = { platform: platform, vm: vm, usb_console: usb_console, psram: psram, wifi: wifi }
       Funicular::HTTP.post('/api/project/config', payload) do |response|
         if response.ok
           patch(
             settings_dialog_open: false,
-            project_config: { 'platform' => platform, 'vm' => vm, 'usb_console' => usb_console, 'psram' => psram },
+            project_config: { 'platform' => platform, 'vm' => vm, 'usb_console' => usb_console, 'psram' => psram, 'wifi' => wifi },
             status: 'プロジェクト設定を保存しました',
             status_kind: 'ok'
           )
