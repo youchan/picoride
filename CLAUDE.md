@@ -1775,6 +1775,18 @@ pullを挟まずにPicoのビルドが最後まで通ること/Rakeタスクが�
 upstreamの実ファイルから`v5.5.4` / `2.3.0`が読めること(`rake docker:required`)、
 サーバーが組み立てる`docker run`コマンドの中身まで。
 
+## R2P2-ESP32本家のrakeタスクがDockerラッパーになった(`native:`)
+
+2026年12月ごろのR2P2-ESP32で、`rake setup_esp32`等のタスク自体が「本家の
+Dockerイメージ(`r2p2-esp32-idf`)を`docker run`して、その中で`rake native:<task>`を
+呼ぶ」ラッパーに変わった(`rakelib/docker.rake`)。picorideはもともとビルド用
+コンテナの中でrakeを叩くので、そのまま呼ぶとコンテナ内でdockerを呼ぼうとして
+`sh: 1: docker: Permission denied`(exit 127)で失敗する(T-Watch用プロジェクトで
+実際に踏んだ)。`server.rb`の`esp32_rake_task`で、チェックアウトに
+`rakelib/docker.rake`があれば`native:setup_esp32`のように`native:`を付けて呼ぶ。
+`idf.py build`は直接呼んでいるので影響を受けない。新しいチェックアウトで
+`native:setup_esp32` → `idf.py build`が通ることを確認済み。
+
 ## PSRAM設定と、home/・lib/ の .mrb へのビルド時コンパイル(ESP32)
 
 T-Watch 2020(素のESP32、ESP32-D0WDQ6)で、ビルドしたファームが`Loading app.rb`の
@@ -1814,3 +1826,38 @@ esp32c3でquadは400)/CDNをnpmのローカルコピーに差し替えたPlaywri
 (esp32でQuadのみ表示、c3では非表示、s3でOctalを保存→再表示、esp32へ切替で
 「使わない」に戻る)。**実機と、PSRAM有効での`idf.py build`は未検証**(この環境では
 ESP-IDFのイメージを取得できない)。
+
+## プロジェクトのmrbgemを変えても差分ビルドでファームに入らない問題(ESP32)
+
+R2P2-ESP32の`components/picoruby-esp32/CMakeLists.txt`は、libmruby.aを作る`rake`を
+`DEPENDS ${MRUBY_CONFIG_STRING} ${CUSTOM_MRBGEM_FILES}`(本家のbuild_configと
+R2P2-ESP32直下の`mrbgems/`)が変わったときしか走らせない。picorideのgem
+(プロジェクトの`mrbgems/`)と`build_config.rb`は`PROJECT_BUILD_CONFIG`のフック経由で
+読まれるだけでCMakeからは見えないので、gemを追加・編集しても`ninja`は
+「何もすることがない」と判断し、**ビルドは成功するのに古いlibmruby.aがリンクされる**
+(T-Watch用プロジェクトでPCF8563のgemを足したときに踏んだ。ビルドログに
+`PicoRuby build`が出ないのが目印)。`server.rb`の`invalidate_libmruby_if_gems_changed`が、
+生成したbuild_configと`mrbgems/`以下の中身のSHA256を状態ディレクトリの
+`.picoride-libmruby-inputs`に覚えておき、変わっていたら`esp32-*/lib/libmruby.a`を
+消してから`idf.py build`する(rake自体は差分ビルドなので全部作り直しにはならない)。
+
+## Wi-Fi設定(USE_WIFI、ESP32)
+
+R2P2-ESP32はWi-Fiのネイティブコード(`ESP32::WiFi` / `Network::WiFi`)を既定ではビルドしない。
+環境変数`USE_WIFI`を付けてビルドしないと`ESP32::WiFi.init`が常に失敗する
+(`ESP32::WiFi.init failed. No ESP32 module is connected?`。T-WatchのNTP時計合わせで踏んだ)。
+プロジェクト設定に`wifi`(bool、`project.toml`にも保存、設定ダイアログのチェックボックス)を足し、
+ONなら`idf.py build`に`USE_WIFI=1`を付ける。
+
+- CMakeが`USE_WIFI`を読むのは構成時だけで、mrubyのオブジェクトも`-DUSE_WIFI`の有無のまま
+  使い回されるので、切り替えたときは`idf.py reconfigure`し、`picoruby/build/esp32-*`を消して
+  作り直す(`use_wifi_changed?`、状態ディレクトリの`.picoride-use-wifi`に前回の値を覚える)。
+  `POST /api/platform`(setup)はUSE_WIFI無しで構成し直すので、このマーカーを消す
+- 素のESP32でPSRAMと一緒に有効にすると`region iram0_0_seg overflowed by 7076 bytes`で
+  リンクに失敗した。Wi-FiドライバをIRAMに置く最適化(`CONFIG_ESP_WIFI_IRAM_OPT` /
+  `CONFIG_ESP_WIFI_RX_IRAM_OPT`)を切るフラグメントを`sdkconfigs/picoride_wifi`として
+  状態ディレクトリに書き出し、`SDKCONFIG_DEFAULTS`に足す(`WIFI_SDKCONFIG`)。
+  `sdkconfig_state`は`# CONFIG_ESP_WIFI_IRAM_OPT is not set`の有無でwifiを判定するので、
+  切り替えるとsdkconfigの作り直しになる
+- T-Watch(esp32 + PSRAM quad + Wi-Fi)でビルドが通ることを確認(app 1.78MB、2MBのパーティションに15%空き)。
+  実機での接続は未確認

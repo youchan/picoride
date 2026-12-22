@@ -6,6 +6,7 @@ require "open3"
 require "shellwords"
 require "fileutils"
 require "uri"
+require "digest"
 require_relative "background_job"
 require_relative "r2p2_state"
 require_relative "project_store"
@@ -176,7 +177,7 @@ module Picoride
       # 一度も設定したことがない)なら「何も設定されていない」扱い
       # (platform/vmはnil、usb_consoleはfalse)にする。
       def read_project_config
-        { "psram" => nil }.merge(
+        { "psram" => nil, "wifi" => false }.merge(
           project_settings[project_root] || { "platform" => nil, "vm" => nil, "usb_console" => false }
         )
       end
@@ -789,7 +790,9 @@ module Picoride
       end
 
       config = {
-        "platform" => platform, "vm" => vm, "usb_console" => payload["usb_console"] == true, "psram" => psram
+        "platform" => platform, "vm" => vm, "usb_console" => payload["usb_console"] == true, "psram" => psram,
+        # Wi-Fi(USE_WIFI)はESP32のビルドだけが見る。Picoはボード(pico_w等)で決まる
+        "wifi" => payload["wifi"] == true
       }
       self.class.project_settings = project_settings.merge(project_root => config)
       ProjectStore.save(active: project_root, paths: known_projects, settings: project_settings)
@@ -1012,11 +1015,30 @@ module Picoride
     PSRAM_TARGETS = { "esp32" => ["quad"], "esp32s3" => ["quad", "octal"] }.freeze
 
     # 設定から SDKCONFIG_DEFAULTS の値を組み立てる。
-    def sdkconfig_defaults_for(usb_console:, psram:)
+    def sdkconfig_defaults_for(usb_console:, psram:, wifi: false)
       fragments = ["sdkconfig.defaults"]
       fragments << USB_CONSOLE_SDKCONFIG if usb_console
       fragments << PSRAM_SDKCONFIGS.fetch(psram) if psram
+      fragments << WIFI_SDKCONFIG if wifi
       fragments.join(";")
+    end
+
+    # Wi-Fi(USE_WIFI)を入れると、素のESP32ではWi-Fiドライバの高速化のためにIRAMへ
+    # 置かれるコードが入りきらず、リンク時に `region iram0_0_seg overflowed` になる
+    # (T-Watch 2020でPSRAMと一緒に有効にして実際に踏んだ。約7KB足りなかった)。
+    # その最適化を切ってフラッシュ上で実行させる設定を、R2P2-ESP32の sdkconfigs/ に
+    # picoride用のファイルとして書き出して SDKCONFIG_DEFAULTS に足す。
+    WIFI_SDKCONFIG = "sdkconfigs/picoride_wifi"
+    WIFI_SDKCONFIG_CONTENT = <<~CONFIG
+      # Written by picoride: keep the Wi-Fi driver out of IRAM so that it fits
+      # CONFIG_ESP_WIFI_IRAM_OPT is not set
+      # CONFIG_ESP_WIFI_RX_IRAM_OPT is not set
+    CONFIG
+
+    def write_wifi_sdkconfig(state_dir)
+      path = File.join(state_dir, WIFI_SDKCONFIG)
+      FileUtils.mkdir_p(File.dirname(path))
+      File.write(path, WIFI_SDKCONFIG_CONTENT) unless File.exist?(path) && File.read(path) == WIFI_SDKCONFIG_CONTENT
     end
 
     # 現在の sdkconfig が、どのUSB Console/PSRAM設定でビルドされているか。
@@ -1024,14 +1046,18 @@ module Picoride
     # 「どちらも無し」扱い({usb_console: false, psram: nil})。
     def sdkconfig_state(state_dir)
       sdkconfig_path = File.join(state_dir, "sdkconfig")
-      return { usb_console: false, psram: nil } unless File.file?(sdkconfig_path)
+      return { usb_console: false, psram: nil, wifi: false } unless File.file?(sdkconfig_path)
 
       lines = File.foreach(sdkconfig_path).map(&:chomp)
       psram =
         if lines.include?("CONFIG_SPIRAM=y")
           lines.include?("CONFIG_SPIRAM_MODE_OCT=y") ? "octal" : "quad"
         end
-      { usb_console: lines.include?("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"), psram: psram }
+      {
+        usb_console: lines.include?("CONFIG_ESP_CONSOLE_USB_SERIAL_JTAG=y"),
+        psram: psram,
+        wifi: lines.include?("# CONFIG_ESP_WIFI_IRAM_OPT is not set")
+      }
     end
 
     # ESP32のビルドで、プロジェクトのhome/・lib/(storage/home・storage/libにコピー済み)の
@@ -1177,20 +1203,83 @@ module Picoride
       build_cmd << " -DPICORB_VM=#{BUILD_VM_FLAGS[vm]}" if vm
 
       env_assignments = [prepare_project_build_config(root)]
+      invalidate_libmruby_if_gems_changed(root, state_dir)
+      wifi = project_config["wifi"] == true
+      env_assignments << "USE_WIFI=1" if wifi
+      reconfigure = use_wifi_changed?(state_dir, wifi) ? "#{env_assignments.join(' ')} idf.py reconfigure && " : ""
       compile = "#{ESP32_COMPILE_STORAGE_COMMAND} && "
 
-      if sdkconfig_state(state_dir) != { usb_console: usb_console, psram: psram }
+      write_wifi_sdkconfig(state_dir) if wifi
+      if sdkconfig_state(state_dir) != { usb_console: usb_console, psram: psram, wifi: wifi }
         # SDKCONFIG_DEFAULTS は sdkconfig ファイルが無いときにしか読まれない仕組みなので、
         # 現在の設定と要求された設定が食い違うときだけ sdkconfig を消してビルドし直す
         # (README.md「If you change SDKCONFIG_DEFAULTS, delete the sdkconfig file and
         # rebuild from scratch」参照。fullclean/deep_cleanでも消えないので明示的に消す)。
         # 値が変わらない限りはこのクリーンビルドを避け、従来通りの差分ビルドのままにする。
-        sdkconfig_defaults = sdkconfig_defaults_for(usb_console: usb_console, psram: psram)
+        sdkconfig_defaults = sdkconfig_defaults_for(usb_console: usb_console, psram: psram, wifi: wifi)
         env_assignments << "SDKCONFIG_DEFAULTS=#{Shellwords.escape(sdkconfig_defaults)}"
         "#{compile}rm -f sdkconfig && #{env_assignments.join(' ')} #{build_cmd}"
       else
-        "#{compile}#{env_assignments.join(' ')} #{build_cmd}"
+        "#{compile}#{reconfigure}#{env_assignments.join(' ')} #{build_cmd}"
       end
+    end
+
+    # R2P2-ESP32のCMakeLists.txt(components/picoruby-esp32)は、libmruby.aを作る`rake`を
+    # 「本家のbuild_config(MRUBY_CONFIG)か、R2P2-ESP32直下のmrbgems/が変わったとき」
+    # しか走らせない(add_custom_commandのDEPENDS)。picorideが足すgem(プロジェクトの
+    # mrbgems/)とbuild_config.rbは、PROJECT_BUILD_CONFIG経由でフックから読まれるだけで
+    # CMakeからは見えないので、gemを追加・編集しても差分ビルドでは`rake`が走らず、
+    # 古いlibmruby.aのままリンクされる(T-Watch用プロジェクトでPCF8563のgemを足したときに
+    # 実際に踏んだ。ビルドは成功するのに実機には入っていない)。
+    # そこで、生成したbuild_configとプロジェクトのmrbgems/以下の中身のダイジェストを
+    # 状態ディレクトリに覚えておき、変わっていたらlibmruby.aを消して`rake`を走らせる
+    # (rake自体は差分ビルドなので、消しても全部作り直しにはならない)。
+    LIBMRUBY_DIGEST_FILENAME = ".picoride-libmruby-inputs"
+
+    # Wi-Fi(Network::WiFi / ESP32::WiFi)はR2P2-ESP32の既定のビルドには入っておらず、
+    # 環境変数USE_WIFIを付けてビルドする必要がある(R2P2-ESP32のREADME「Enabling WiFi」)。
+    # ただしCMakeがUSE_WIFIを読むのは構成(configure)のときだけで、mrubyの
+    # ビルド(rake)も-DUSE_WIFIの有無で作ったオブジェクトを使い回すので、切り替えたときは
+    # `idf.py reconfigure` をし、mrubyのビルドディレクトリ(esp32-*)を消して作り直す。
+    # 最後にどちらでビルドしたかを状態ディレクトリの .picoride-use-wifi に覚えておく。
+    USE_WIFI_MARKER = ".picoride-use-wifi"
+
+    def use_wifi_changed?(state_dir, wifi)
+      marker = File.join(state_dir, USE_WIFI_MARKER)
+      previous = File.exist?(marker) && File.read(marker).strip == "1"
+      return false if previous == wifi
+
+      Dir.glob(File.join(state_dir, "components", "picoruby-esp32", "picoruby", "build", "esp32-*"))
+        .each { |dir| FileUtils.rm_rf(dir) }
+      File.write(marker, wifi ? "1" : "0")
+      true
+    end
+
+    def invalidate_libmruby_if_gems_changed(root, state_dir)
+      digest = Digest::SHA256.new
+      digest << File.read(File.join(root, GENERATED_BUILD_CONFIG_FILENAME))
+      Dir.glob(File.join(root, MRBGEMS_DIRNAME, "**", "*")).sort.each do |path|
+        next unless File.file?(path)
+        digest << path.delete_prefix(root) << "\0" << File.binread(path) << "\0"
+      end
+      digest_file = File.join(state_dir, LIBMRUBY_DIGEST_FILENAME)
+      current = digest.hexdigest
+      return if File.exist?(digest_file) && File.read(digest_file).strip == current
+
+      Dir.glob(File.join(state_dir, "components", "picoruby-esp32", "picoruby", "build",
+                         "esp32-*", "lib", "libmruby.a")).each { |lib| FileUtils.rm_f(lib) }
+      File.write(digest_file, current)
+    end
+
+    # R2P2-ESP32のrakeタスク名。本家は2026年12月ごろから、`setup_esp32`等のタスク自体が
+    # 「自前のDockerイメージ(r2p2-esp32-idf)を`docker run`してその中で`rake native:<task>`を
+    # 呼ぶ」ラッパーになった(rakelib/docker.rake)。picorideはもともとビルド用コンテナの
+    # 中でrakeを叩いているので、ラッパーを呼ぶとコンテナの中でさらにdockerを呼ぼうとして
+    # `docker: Permission denied`(exit 127)で失敗する。ESP-IDF入りの環境で直接動く
+    # 本体は`native:`側なので、それがあるチェックアウトでは`native:`を付けて呼ぶ。
+    # 古いチェックアウト(rakelib/docker.rakeが無い)では従来通りの名前のまま。
+    def esp32_rake_task(state_dir, task)
+      File.exist?(File.join(state_dir, "rakelib", "docker.rake")) ? "native:#{task}" : task
     end
 
     # プラットフォーム(ターゲットチップ)セットアップの実行状態とログを返す。
@@ -1203,7 +1292,7 @@ module Picoride
     # バックグラウンドで実行する。ターゲット自体はリクエストでは受け取らず、
     # 設定ダイアログで保存された値を使う。
     #
-    # - ESP32: `rake setup_#{platform}`。deep_clean + setup(mrubyの再ビルド) +
+    # - ESP32: `rake setup_#{platform}`(新しいR2P2-ESP32では`native:setup_...`、esp32_rake_task参照)。deep_clean + setup(mrubyの再ビルド) +
     #   idf.py set-target という重い処理の直列実行(R2P2-ESP32/rakelib/setup.rake参照)。
     # - Pico: `rake r2p2:{vm}:{board}:clean`。Picoはボード×VMごとにビルド
     #   ディレクトリが分かれていてターゲット切り替えの準備は不要なので、
@@ -1231,7 +1320,9 @@ module Picoride
           board, vm = pico_board_and_vm!(project_config)
           "#{PICO_PREPARE_COMMAND} && rake r2p2:#{vm}:#{board}:clean"
         else
-          "rake setup_#{platform}"
+          # setupはUSE_WIFI無しで構成し直すので、次のビルドでWi-Fiの設定を反映し直させる
+          FileUtils.rm_f(File.join(state_dir, USE_WIFI_MARKER))
+          "rake #{esp32_rake_task(state_dir, "setup_#{platform}")}"
         end
 
       started = PLATFORM_JOB.start(builder_docker_command(family, state_dir, root, inner_cmd))

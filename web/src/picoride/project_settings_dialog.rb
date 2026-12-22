@@ -12,7 +12,7 @@
 #
 # 他のパネルと同じく表示専用。値の変更/保存/キャンセルは
 # props[:on_platform_change] / props[:on_vm_change] / props[:on_usb_console_change] /
-# props[:on_psram_change] /
+# props[:on_psram_change] / props[:on_wifi_change] /
 # props[:on_save] / props[:on_cancel] 経由で親(EditorApp)に委譲する。
 #
 # ターゲットはESP32系とRaspberry Pi Pico系の2ファミリーに分かれていて、
@@ -113,6 +113,7 @@ module PicoRIDE
             else
               render_usb_console_checkbox
               render_psram_select unless ProjectSettingsDialog.psram_options_for(props[:platform]).empty?
+              render_wifi_checkbox
             end
           end
           div(class: 'dialog-actions') do
@@ -155,6 +156,13 @@ module PicoRIDE
       return unless node
       on_usb_console_change = props[:on_usb_console_change]
       on_usb_console_change.call(truthy?(node[:checked])) if on_usb_console_change
+    end
+
+    def handle_wifi_change(event)
+      node = refs[:wifi_checkbox]
+      return unless node
+      on_wifi_change = props[:on_wifi_change]
+      on_wifi_change.call(truthy?(node[:checked])) if on_wifi_change
     end
 
     def handle_psram_change(event)
@@ -233,6 +241,18 @@ module PicoRIDE
       label(class: 'build-option') do
         render_usb_console_input
         span { 'USB Console(外部UART変換チップなしのボード向け)' }
+      end
+    end
+
+    # R2P2-ESP32 compiles the Wi-Fi code (ESP32::WiFi / Network::WiFi) only with USE_WIFI=1
+    def render_wifi_checkbox
+      label(class: 'build-option') do
+        if props[:wifi]
+          tag(:input, type: 'checkbox', ref: :wifi_checkbox, checked: true, onchange: :handle_wifi_change)
+        else
+          tag(:input, type: 'checkbox', ref: :wifi_checkbox, onchange: :handle_wifi_change)
+        end
+        span { 'Wi-Fi(Network::WiFi を使う。ファームが大きくなる)' }
       end
     end
 
